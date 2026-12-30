@@ -56,7 +56,7 @@ impl QueryResponse {
 impl Client {
     /// Utilises reqwest's default tls choice for the enabled set of options.
     pub fn new() -> Result<Self> {
-        let inner = reqwest::Client::builder().build()?;
+        let inner = reqwest::Client::builder().http1_only().build()?;
         Ok(Self { inner })
     }
     #[cfg(feature = "rustls")]

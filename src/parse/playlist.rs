@@ -6,7 +6,7 @@ use super::{
 };
 use crate::common::{
     ApiOutcome, ArtistChannelID, ContinuationParams, EpisodeID, Explicit, LibraryManager,
-    LikeStatus, PlaylistID, SetVideoID, Thumbnail, UploadEntityID, VideoID,
+    LikeStatus, PlaylistID, SetVideoID, Thumbnail, UploadEntityID, VideoID, YoutubeID,
 };
 use crate::continuations::ParseFromContinuable;
 use crate::nav_consts::{
@@ -199,8 +199,8 @@ impl<'a> ParseFrom<DeletePlaylistQuery<'a>> for () {
 
 impl<'a> ParseFrom<GetPlaylistDetailsQuery<'a>> for GetPlaylistDetails {
     fn parse_from(p: ProcessedResult<GetPlaylistDetailsQuery<'a>>) -> crate::Result<Self> {
-        let json_crawler: JsonCrawlerOwned = p.into();
-        get_playlist_details(json_crawler)
+        let requested = p.query.id.get_raw();
+        get_playlist_details(p.into(), requested)
     }
 }
 
@@ -299,10 +299,15 @@ fn parse_watch_playlist_track_from_video_renderer<C: JsonCrawler>(
     mut video_renderer: C::BorrowTo<'_>,
 ) -> Result<WatchPlaylistTrack> {
     let title = video_renderer.take_value_pointer(TITLE_TEXT)?;
-    let author = video_renderer.take_value_pointer(concatcp!("/shortBylineText", RUN_TEXT))?;
-    let duration = video_renderer.take_value_pointer(concatcp!("/lengthText", RUN_TEXT))?;
     let video_id = video_renderer.take_value_pointer(NAVIGATION_VIDEO_ID)?;
-    let thumbnails = video_renderer.take_value_pointer(THUMBNAIL)?;
+    // Presentation fields can be absent even on playable rows (e.g. live videos).
+    let author = video_renderer
+        .take_value_pointers(&[concatcp!("/shortBylineText", RUN_TEXT), "/shortBylineText/simpleText"])
+        .unwrap_or_default();
+    let duration = video_renderer
+        .take_value_pointers(&[concatcp!("/lengthText", RUN_TEXT), "/lengthText/simpleText"])
+        .unwrap_or_default();
+    let thumbnails = video_renderer.take_value_pointer(THUMBNAIL).unwrap_or_default();
     Ok(WatchPlaylistTrack {
         title,
         author,
@@ -313,11 +318,11 @@ fn parse_watch_playlist_track_from_video_renderer<C: JsonCrawler>(
 }
 
 pub(crate) fn parse_playlist_song(
-    title: String,
     track_no: usize,
     mut data: impl JsonCrawler,
 ) -> Result<PlaylistSong> {
-    let video_id = data.take_value_pointer(concatcp!(
+    let columns = super::search::parse_responsive_columns(&mut data);
+    let video_id: VideoID = data.take_value_pointer(concatcp!(
         PLAY_BUTTON,
         "/playNavigationEndpoint",
         WATCH_VIDEO_ID
@@ -325,17 +330,24 @@ pub(crate) fn parse_playlist_song(
     let library_management =
         parse_library_management_items_from_menu(data.borrow_pointer(MENU_ITEMS)?)?;
     let like_status = data.take_value_pointer(MENU_LIKE_STATUS)?;
-    let artists = super::parse_song_artists(&mut data, 1)?;
-    // Some playlist types (Potentially just Featured Playlists) have a 'Plays'
-    // field between Artist and Album.
-    // TODO: Find a more efficient way, and potentially parse Featured Playlists
-    // differently.
-    let album_col_idx = if data.path_exists("/flexColumns/3") {
-        3
-    } else {
-        2
-    };
-    let album = super::parse_song_album(&mut data, album_col_idx)?;
+    let scoped = super::search::parse_scoped_song_metadata(
+        &columns,
+        Some(video_id.get_raw()),
+        super::search::SongRowSurface::Playlist,
+    );
+    // Album is mandatory here, so conflicting or missing reference evidence
+    // cannot be represented as unknown without changing the public type.
+    let album = scoped.album.ok_or_else(|| {
+        let reason = if scoped.album_conflict {
+            "conflicting album references"
+        } else {
+            "missing album reference"
+        };
+        Error::other_code(
+            0,
+            format!("Playlist song {} has {reason}", video_id.get_raw()),
+        )
+    })?;
     let duration = data
         .borrow_pointer(fixed_column_item_pointer(0))?
         .take_value_pointers(&["/text/simpleText", "/text/runs/0/text"])?;
@@ -360,8 +372,8 @@ pub(crate) fn parse_playlist_song(
         track_no,
         duration,
         library_management,
-        title,
-        artists,
+        title: scoped.title,
+        artists: scoped.artists,
         like_status,
         thumbnails,
         explicit,
@@ -512,16 +524,20 @@ pub(crate) fn parse_playlist_item(
     let Ok(mut data) = json.borrow_pointer(MRLIR) else {
         return Ok(None);
     };
-    let title = super::parse_flex_column_item(&mut data, 0, 0)?;
-    if title == "Song deleted" {
-        return Ok(None);
-    }
-    // Handle not available case
+    // Handle not available case before title/identity requirements, so a
+    // titleless unavailable row cannot abort the page.
     if let Ok("MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT") =
         data.take_value_pointer::<String>(DISPLAY_POLICY).as_deref()
     {
         return Ok(None);
     };
+    let title = data.borrow_value_pointer::<String>(format!(
+        "{}/text/runs/0/text",
+        flex_column_item_pointer(0)
+    ))?;
+    if title == "Song deleted" {
+        return Ok(None);
+    }
     let video_type_path = concatcp!(
         PLAY_BUTTON,
         "/playNavigationEndpoint",
@@ -535,9 +551,9 @@ pub(crate) fn parse_playlist_item(
         | YoutubeMusicVideoType::OfficialSourceMusic => Some(PlaylistItem::Video(
             parse_playlist_video(title, track_no, data)?,
         )),
-        YoutubeMusicVideoType::Atv => Some(PlaylistItem::Song(parse_playlist_song(
-            title, track_no, data,
-        )?)),
+        YoutubeMusicVideoType::Atv => {
+            Some(PlaylistItem::Song(parse_playlist_song(track_no, data)?))
+        }
         YoutubeMusicVideoType::Upload => Some(PlaylistItem::UploadSong(
             parse_playlist_upload_song(title, track_no, data)?,
         )),
@@ -571,7 +587,7 @@ where
 }
 
 // NOTE: Similar code to get_album_2024
-fn get_playlist_details(json_crawler: JsonCrawlerOwned) -> Result<GetPlaylistDetails> {
+fn get_playlist_details(json_crawler: JsonCrawlerOwned, requested: &str) -> Result<GetPlaylistDetails> {
     let mut columns = json_crawler.navigate_pointer(TWO_COLUMN)?;
     let header =
         columns.borrow_pointer(concatcp!(TAB_CONTENT, SECTION_LIST_ITEM, RESPONSIVE_HEADER));
@@ -629,11 +645,17 @@ fn get_playlist_details(json_crawler: JsonCrawlerOwned) -> Result<GetPlaylistDet
         .nth(4)
         .map(|mut item| item.take_value_pointer("/text"))
         .transpose()?;
+    // Browse IDs carry a VL prefix that watch endpoints omit.
     let id = header
-        .navigate_pointer("/buttons")?
-        .try_into_iter()?
-        .find_path("/musicPlayButtonRenderer")?
-        .take_value_pointer("/playNavigationEndpoint/watchEndpoint/playlistId")?;
+        .navigate_pointer("/buttons")
+        .and_then(|buttons| buttons.try_into_iter())
+        .and_then(|buttons| buttons.find_path("/musicPlayButtonRenderer"))
+        .and_then(|mut button| button.take_value_pointer::<PlaylistID<'static>>(
+            "/playNavigationEndpoint/watchEndpoint/playlistId",
+        ))
+        .ok()
+        .filter(|id| !id.get_raw().trim().is_empty())
+        .unwrap_or_else(|| PlaylistID::from_raw(requested.strip_prefix("VL").unwrap_or(requested).to_owned()));
     Ok(GetPlaylistDetails {
         id,
         privacy,
@@ -653,12 +675,14 @@ fn get_playlist_details(json_crawler: JsonCrawlerOwned) -> Result<GetPlaylistDet
 mod tests {
     use crate::auth::BrowserToken;
     use crate::common::{ApiOutcome, PlaylistID, VideoID, YoutubeID};
+    use crate::parse::PlaylistItem;
     use crate::query::playlist::GetPlaylistDetailsQuery;
     use crate::query::{
         AddPlaylistItemsQuery, EditPlaylistQuery, GetPlaylistTracksQuery, GetWatchPlaylistQuery,
     };
     use crate::{Error, process_json};
-    use serde_json::json;
+    use json_crawler::{JsonCrawler, JsonCrawlerOwned};
+    use serde_json::{Value, json};
     use pretty_assertions::assert_eq;
     use std::path::Path;
 
@@ -817,5 +841,524 @@ mod tests {
         assert_eq!(tracks[0].video_id, VideoID::from_raw("video1"));
         assert_eq!(tracks[1].title, "Second song");
         assert_eq!(tracks[1].video_id, VideoID::from_raw("video2"));
+    }
+
+    #[tokio::test]
+    async fn test_playlist_song_linked_duration_like_album_is_not_duration() {
+    // Synthetic reference-classification regression only; this does not claim
+    // that a real captured song has an album titled "4:44".
+    let row = playlist_song_row(
+        vec![
+            flex_column_text("Playlist 4:44"),
+            flex_column(vec![browse_run("Artist 444", "UCartist444")]),
+            flex_column(vec![browse_run("4:44", "MPalbum444")]),
+        ],
+        "vid-444",
+    );
+
+    let items = parse_playlist_items_for_test(playlist_tracks_source(vec![row])).unwrap();
+
+    let PlaylistItem::Song(song) = &items[0] else {
+        panic!("expected a playlist song, got {:?}", items[0]);
+    };
+    assert_eq!(song.album.name, "4:44");
+    assert_eq!(song.album.id.get_raw(), "MPalbum444");
+}
+
+    #[tokio::test]
+    async fn test_playlist_song_album_reference_fallback_and_authoritative_types() {
+        let fallback = playlist_song_row(
+            vec![
+                flex_column_text("MPRE fallback song"),
+                flex_column(vec![browse_run("Credit Artist", "UCcredit")]),
+                flex_column(vec![browse_run_with_page_type(
+                    "Fallback Album",
+                    "MPREfallback",
+                    None,
+                )]),
+            ],
+            "vid-fallback",
+        );
+        let scoped = scoped_playlist_metadata(fallback, "vid-fallback");
+        assert_eq!(
+            scoped.album.as_ref().map(|album| album.id.get_raw()),
+            Some("MPREfallback")
+        );
+
+        for (id, page_type, label) in [
+            (
+                "MPSPPpodcast",
+                "MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE",
+                "Podcast show",
+            ),
+            (
+                "MPEDtrack-credit",
+                "MUSIC_PAGE_TYPE_NON_MUSIC_AUDIO_TRACK_PAGE",
+                "Track credit",
+            ),
+            (
+                "MPREconflicting-type",
+                "MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE",
+                "Conflicting type",
+            ),
+        ] {
+            let row = playlist_song_row(
+                vec![
+                    flex_column_text("Non-album reference song"),
+                    flex_column(vec![browse_run("Credit Artist", "UCcredit")]),
+                    flex_column(vec![browse_run_with_page_type(label, id, Some(page_type))]),
+                ],
+                "vid-non-album",
+            );
+            let scoped = scoped_playlist_metadata(row, "vid-non-album");
+            assert!(scoped.album.is_none(), "{id} was accepted as an album");
+            assert_eq!(
+                scoped.artist_display, "Credit Artist",
+                "{id} suppressed artist credit"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_playlist_song_numeric_album_id_uses_authoritative_album_page_type() {
+        let row = playlist_song_row(
+            vec![
+                flex_column_text("Numeric album song"),
+                flex_column(vec![browse_run("Credit Artist", "UCcredit")]),
+                flex_column(vec![browse_run_with_page_type(
+                    "Numeric Album",
+                    "1",
+                    Some("MUSIC_PAGE_TYPE_ALBUM"),
+                )]),
+            ],
+            "vid-numeric-album",
+        );
+        let items = parse_playlist_items_for_test(playlist_tracks_source(vec![row])).unwrap();
+        let PlaylistItem::Song(song) = &items[0] else {
+            panic!("expected a playlist song, got {:?}", items[0]);
+        };
+        assert_eq!(song.album.id.get_raw(), "1");
+        assert_eq!(song.album.name, "Numeric Album");
+    }
+
+#[tokio::test]
+async fn test_playlist_song_empty_artist_column_keeps_album() {
+    let row = playlist_song_row(
+        vec![
+            flex_column_text("Playlist Empty Artist"),
+            flex_column(vec![]),
+            flex_column(vec![browse_run("Album Empty", "MPalbumEmpty")]),
+        ],
+        "vid-empty",
+    );
+
+    let items = parse_playlist_items_for_test(playlist_tracks_source(vec![row])).unwrap();
+
+    let PlaylistItem::Song(song) = &items[0] else {
+        panic!("expected a playlist song, got {:?}", items[0]);
+    };
+    assert_eq!(song.album.name, "Album Empty");
+    assert_eq!(song.album.id.get_raw(), "MPalbumEmpty");
+}
+
+#[tokio::test]
+async fn test_playlist_song_preserves_unlinked_guest_artist() {
+    let row = playlist_song_row(
+        vec![
+            flex_column_text("Playlist Guest Song"),
+            flex_column(vec![
+                browse_run("Leader", "UCleader"),
+                text_run(", "),
+                text_run("Guest"),
+            ]),
+            flex_column(vec![browse_run("Album Guest", "MPalbumGuest")]),
+        ],
+        "vid-guest",
+    );
+
+    let items = parse_playlist_items_for_test(playlist_tracks_source(vec![row])).unwrap();
+
+    let PlaylistItem::Song(song) = &items[0] else {
+        panic!("expected a playlist song, got {:?}", items[0]);
+    };
+    assert_eq!(song.artists.len(), 2);
+    assert_eq!(song.artists[0].name, "Leader");
+    assert_eq!(
+        song.artists[0].id.as_ref().map(|id| id.get_raw()),
+        Some("UCleader")
+    );
+    assert_eq!(song.artists[1].name, "Guest");
+    assert_eq!(song.artists[1].id, None);
+    assert_eq!(song.album.id.get_raw(), "MPalbumGuest");
+}
+
+#[tokio::test]
+async fn test_playlist_song_unlinked_credit_not_overridden_by_album_associated_artist() {
+    // The album column's associated artist link must not become the row artist
+    // or suppress the mandatory album.
+    let row = playlist_song_row(
+        vec![
+            flex_column_text("Unlinked Credit Song"),
+            flex_column_text("Unlinked Credit"),
+            flex_column(vec![
+                browse_run("Album Associated", "MPalbumAssociated"),
+                text_run(" • "),
+                browse_run("Associated Artist", "UCassociated"),
+            ]),
+        ],
+        "vid-associated",
+    );
+
+    let items = parse_playlist_items_for_test(playlist_tracks_source(vec![row])).unwrap();
+
+    let PlaylistItem::Song(song) = &items[0] else {
+        panic!("expected a playlist song, got {:?}", items[0]);
+    };
+    assert_eq!(song.album.name, "Album Associated");
+    assert_eq!(song.album.id.get_raw(), "MPalbumAssociated");
+    assert_eq!(song.artists.len(), 1);
+    assert_eq!(song.artists[0].name, "Unlinked Credit");
+    assert_eq!(song.artists[0].id, None);
+}
+
+#[tokio::test]
+async fn test_playlist_song_single_segment_multiple_albums_conflict() {
+    let row = playlist_song_row(
+        vec![
+            flex_column_text("Playlist Multi Album Segment"),
+            flex_column(vec![browse_run("Artist Multi", "UCartistMulti")]),
+            flex_column(vec![
+                browse_run("Album One", "MPalbumOne"),
+                text_run(", "),
+                browse_run("Album Two", "MPalbumTwo"),
+            ]),
+        ],
+        "vid-multi",
+    );
+
+    let error = parse_playlist_items_for_test(playlist_tracks_source(vec![row]))
+        .expect_err("distinct album refs in one segment must conflict");
+    let message = format!("{error:?}");
+    assert!(
+        message.contains("conflicting album references"),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_playlist_greyed_out_row_without_title_is_skipped() {
+    let greyed_out = json!({
+        "musicResponsiveListItemRenderer": {
+            "musicItemRendererDisplayPolicy": "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT"
+        }
+    });
+    let valid = playlist_song_row(
+        vec![
+            flex_column_text("Playlist Available"),
+            flex_column(vec![browse_run("Artist Available", "UCavailable")]),
+            flex_column(vec![browse_run("Album Available", "MPalbumAvailable")]),
+        ],
+        "vid-available",
+    );
+
+    let items =
+        parse_playlist_items_for_test(playlist_tracks_source(vec![greyed_out, valid])).unwrap();
+
+    assert_eq!(items.len(), 1);
+    let PlaylistItem::Song(song) = &items[0] else {
+        panic!("expected a playlist song, got {:?}", items[0]);
+    };
+    assert_eq!(song.title, "Playlist Available");
+}
+
+fn text_run(text: &str) -> Value {
+        json!({ "text": text })
+    }
+
+    fn browse_run(text: &str, browse_id: &str) -> Value {
+        let page_type = browse_id.starts_with("MP").then_some("MUSIC_PAGE_TYPE_ALBUM");
+        browse_run_with_page_type(text, browse_id, page_type)
+    }
+
+    fn browse_run_with_page_type(
+        text: &str,
+        browse_id: &str,
+        page_type: Option<&str>,
+    ) -> Value {
+        let mut endpoint = json!({ "browseId": browse_id });
+        if let Some(page_type) = page_type {
+            endpoint["browseEndpointContextSupportedConfigs"] = json!({
+                "browseEndpointContextMusicConfig": { "pageType": page_type }
+            });
+        }
+        json!({ "text": text, "navigationEndpoint": { "browseEndpoint": endpoint } })
+    }
+
+    fn scoped_playlist_metadata(
+        row: Value,
+        video_id: &str,
+    ) -> crate::parse::search::ScopedSongMetadata {
+        let source = serde_json::to_string(&row).unwrap();
+        let crawler = JsonCrawlerOwned::new(source, row);
+        let mut renderer = crawler
+            .navigate_pointer("/musicResponsiveListItemRenderer")
+            .unwrap();
+        let columns = crate::parse::search::parse_responsive_columns(&mut renderer);
+        crate::parse::search::parse_scoped_song_metadata(
+            &columns,
+            Some(video_id),
+            crate::parse::search::SongRowSurface::Playlist,
+        )
+    }
+
+    fn video_run(text: &str, video_id: &str) -> Value {
+        json!({
+            "text": text,
+            "navigationEndpoint": { "watchEndpoint": { "videoId": video_id } }
+        })
+    }
+
+    fn flex_column(runs: Vec<Value>) -> Value {
+        json!({
+            "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": runs } }
+        })
+    }
+
+    fn flex_column_text(text: &str) -> Value {
+        flex_column(vec![text_run(text)])
+    }
+
+    fn playlist_song_row(flex_columns: Vec<Value>, video_id: &str) -> Value {
+        json!({
+            "musicResponsiveListItemRenderer": {
+                "flexColumns": flex_columns,
+                "fixedColumns": [{
+                    "musicResponsiveListItemFixedColumnRenderer": {
+                        "text": { "simpleText": "3:15" }
+                    }
+                }],
+                "overlay": {
+                    "musicItemThumbnailOverlayRenderer": {
+                        "content": {
+                            "musicPlayButtonRenderer": {
+                                "playNavigationEndpoint": {
+                                    "watchEndpoint": {
+                                        "videoId": video_id,
+                                        "watchEndpointMusicSupportedConfigs": {
+                                            "watchEndpointMusicConfig": {
+                                                "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "menu": {
+                    "menuRenderer": {
+                        "items": [{
+                            "menuNavigationItemRenderer": {
+                                "navigationEndpoint": {
+                                    "watchEndpoint": { "playlistId": "PLtest" }
+                                }
+                            }
+                        }],
+                        "topLevelButtons": [{
+                            "likeButtonRenderer": { "likeStatus": "INDIFFERENT" }
+                        }]
+                    }
+                },
+                "thumbnail": {
+                    "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [] } }
+                }
+            }
+        })
+    }
+
+    fn playlist_tracks_source(rows: Vec<Value>) -> String {
+        json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "musicPlaylistShelfRenderer": { "contents": rows }
+                            }]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn playlist_tracks_continuation(rows: Vec<Value>) -> String {
+        json!({
+            "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": { "continuationItems": rows }
+            }]
+        })
+        .to_string()
+    }
+
+    fn parse_playlist_items_for_test(source: String) -> crate::Result<Vec<PlaylistItem>> {
+        process_json::<_, BrowserToken>(
+            source,
+            GetPlaylistTracksQuery::new(PlaylistID::from_raw("PLtest")),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_playlist_song_uses_scoped_columns_with_inserted_plays_and_empty_slot() {
+        let row = playlist_song_row(
+            vec![
+                flex_column_text("Playlist Song"),
+                flex_column_text("2.4M plays"),
+                flex_column(vec![
+                    browse_run("Artist A", "UCartistA"),
+                    text_run(", "),
+                    browse_run("Artist B", "UCartistB"),
+                ]),
+                flex_column(vec![]),
+                flex_column(vec![browse_run("Album P", "MPalbumP")]),
+            ],
+            "vid-p1",
+        );
+
+        let items =
+            parse_playlist_items_for_test(playlist_tracks_source(vec![row])).unwrap();
+
+        assert_eq!(items.len(), 1);
+        let PlaylistItem::Song(song) = &items[0] else {
+            panic!("expected a playlist song, got {:?}", items[0]);
+        };
+        assert_eq!(song.title, "Playlist Song");
+        assert_eq!(song.album.name, "Album P");
+        assert_eq!(song.album.id.get_raw(), "MPalbumP");
+        assert_eq!(song.artists.len(), 2);
+        assert_eq!(song.artists[0].name, "Artist A");
+        assert_eq!(
+            song.artists[0].id.as_ref().map(|id| id.get_raw()),
+            Some("UCartistA")
+        );
+        assert_eq!(song.artists[1].name, "Artist B");
+        assert_eq!(
+            song.artists[1].id.as_ref().map(|id| id.get_raw()),
+            Some("UCartistB")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_playlist_song_collapses_repeated_artist_ids_but_keeps_same_name_ids() {
+        let row = playlist_song_row(
+            vec![
+                flex_column_text("Repeated Artist Song"),
+                flex_column(vec![
+                    browse_run("Same Name", "UCsameOne"),
+                    text_run(", "),
+                    browse_run("Same Name", "UCsameTwo"),
+                    text_run(", "),
+                    browse_run("Same Name", "UCsameOne"),
+                ]),
+                flex_column(vec![browse_run("Album R", "MPalbumR")]),
+            ],
+            "vid-r1",
+        );
+
+        let items =
+            parse_playlist_items_for_test(playlist_tracks_source(vec![row])).unwrap();
+
+        let PlaylistItem::Song(song) = &items[0] else {
+            panic!("expected a playlist song, got {:?}", items[0]);
+        };
+        assert_eq!(song.artists.len(), 2);
+        assert_eq!(song.artists[0].name, "Same Name");
+        assert_eq!(
+            song.artists[0].id.as_ref().map(|id| id.get_raw()),
+            Some("UCsameOne")
+        );
+        assert_eq!(song.artists[1].name, "Same Name");
+        assert_eq!(
+            song.artists[1].id.as_ref().map(|id| id.get_raw()),
+            Some("UCsameTwo")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_playlist_song_conflicting_albums_return_descriptive_error() {
+        let row = playlist_song_row(
+            vec![
+                flex_column_text("Conflicting Album Song"),
+                flex_column(vec![browse_run("Artist C", "UCartistC")]),
+                flex_column(vec![browse_run("Album One", "MPalbumOne")]),
+                flex_column(vec![browse_run("Album Two", "MPalbumTwo")]),
+            ],
+            "vid-c1",
+        );
+
+        let error = parse_playlist_items_for_test(playlist_tracks_source(vec![row]))
+            .expect_err("conflicting album references must fail");
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("conflicting album references"),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_playlist_song_linked_title_column_keeps_suffix_when_reordered() {
+        let row = playlist_song_row(
+            vec![
+                flex_column(vec![browse_run("Artist P4", "UCartistP4")]),
+                flex_column_text("1.0M plays"),
+                flex_column(vec![
+                    video_run("Playlist Main", "vid-p4"),
+                    text_run(" (Remix)"),
+                ]),
+                flex_column(vec![browse_run("Album P4", "MPalbumP4")]),
+            ],
+            "vid-p4",
+        );
+
+        let items =
+            parse_playlist_items_for_test(playlist_tracks_source(vec![row])).unwrap();
+
+        let PlaylistItem::Song(song) = &items[0] else {
+            panic!("expected a playlist song, got {:?}", items[0]);
+        };
+        assert_eq!(song.title, "Playlist Main (Remix)");
+        assert_eq!(song.album.name, "Album P4");
+        assert_eq!(song.artists.len(), 1);
+        assert_eq!(song.artists[0].name, "Artist P4");
+    }
+
+    #[tokio::test]
+    async fn test_playlist_song_continuation_uses_scoped_columns() {
+        let row = playlist_song_row(
+            vec![
+                flex_column_text("Continued Song"),
+                flex_column(vec![browse_run("Artist X", "UCartistX")]),
+                flex_column(vec![browse_run("Album X", "MPalbumX")]),
+            ],
+            "vid-x1",
+        );
+        let query = GetPlaylistTracksQuery::new(PlaylistID::from_raw("PLtest"));
+        let continuation_query = crate::query::GetContinuationsQuery::new_mock_unchecked(&query);
+
+        let items = process_json::<_, BrowserToken>(
+            playlist_tracks_continuation(vec![row]),
+            continuation_query,
+        )
+        .unwrap();
+
+        assert_eq!(items.len(), 1);
+        let PlaylistItem::Song(song) = &items[0] else {
+            panic!("expected a playlist song, got {:?}", items[0]);
+        };
+        assert_eq!(song.title, "Continued Song");
+        assert_eq!(song.album.name, "Album X");
+        assert_eq!(song.artists.len(), 1);
+        assert_eq!(song.artists[0].name, "Artist X");
     }
 }

@@ -222,7 +222,7 @@ impl Display for Error {
 }
 impl From<reqwest::Error> for Error {
     fn from(err: reqwest::Error) -> Self {
-        let message = err.to_string();
+        let message = format!("{err:?}");
         Self {
             inner: Box::new(ErrorKind::Web { message }),
         }

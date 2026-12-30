@@ -83,7 +83,7 @@ pub struct GetPlaylistTracksQuery<'a> {
 // Suspect this requires a browseId, not a playlistId - i.e requires VL at the
 // start.
 pub struct GetPlaylistDetailsQuery<'a> {
-    id: PlaylistID<'a>,
+    pub(crate) id: PlaylistID<'a>,
 }
 
 pub struct DeletePlaylistQuery<'a> {
